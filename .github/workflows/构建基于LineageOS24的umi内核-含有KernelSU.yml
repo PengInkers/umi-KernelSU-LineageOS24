@@ -560,8 +560,8 @@ jobs:
 
       - name: 7. 打包刷机包
         run: |
-          # 修正 AnyKernel 中的 KernelSU-Next 残留标识
-          sed -i 's/KernelSU Next SUSFS Kernel/KernelSU v0.9.5 SUSFS Kernel/g' $GITHUB_WORKSPACE/kernel_workspace/src/Anykernel/anykernel.sh
+          # 修正 AnyKernel 刷机界面显示的标识和作者
+          sed -i 's/^kernel\.string=.*/kernel.string=KernelSU v0.9.5 SUSFS Kernel by PengInkers/' $GITHUB_WORKSPACE/kernel_workspace/src/Anykernel/anykernel.sh
           cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel/out/arch/arm64/boot
           ls -lh Image
           mkdir -p $GITHUB_WORKSPACE/kernel_workspace/src/Anykernel/kernels/miui/
