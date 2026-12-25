@@ -11,4 +11,4 @@
 
 ## 使用方式
 
-在 GitHub Actions 中手动触发（workflow_dispatch）对应的工作流，构建完成后下载 Artifacts 中的 AnyKernel 刷机包，在解锁 Bootloader 的设备上刷入。
+在 GitHub Actions 中手动触发（workflow_dispatch）对应的工作流，构建完成后下载 Artifacts 中的 AnyKernel 刷机包，在解锁 Bootloader 的小米10（代号umi）设备上刷入。
