@@ -7,7 +7,7 @@
 | 工作流 | KernelSU 版本 | 集成方式 | 说明 |
 | --- | --- | --- | --- |
 | `构建基于LineageOS24的umi内核-含有KernelSU.yml` | **KernelSU v0.9.5**（官方最后一版支持非 GKI 的版本） | 官方 non-GKI 文档手动 hook | 含 SUSFS v1.5.5；管理器需使用官方 KernelSU v0.9.5 Manager APK |
-| `构建基于LineageOS24的umi内核-含有KernelSU-Next.yml` | **KernelSU-Next legacy**（`next/kernel/setup.sh -s legacy`） | KernelSU-Next non-GKI 文档手动 hook | 不含 SUSFS；管理器需使用 KernelSU-Next Manager（与内核版本配套） |
+| `构建基于LineageOS24的umi内核-含有KernelSU-Next.yml` | **KernelSU-Next legacy**（固定提交 `e3292239`，UAPI 5） | KernelSU-Next non-GKI 文档手动 hook | 不含 SUSFS；管理器使用 KernelSU-Next v3.4.2 Manager（UAPI 5） |
 
 ## 使用方式
 
