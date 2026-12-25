@@ -1,4 +1,4 @@
-name: Build LineageOS 24 KSUN SUSFS Kernel
+name: Build LineageOS 24 KernelSU SUSFS Kernel
 on:
   workflow_dispatch:
     inputs:
@@ -45,237 +45,27 @@ jobs:
           git clone https://github.com/clcwpwqi/kernel.git src
           git clone https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-4.19 --depth=1 susfs
 
-      - name: 3. 添加 KernelSU Next (自动匹配 v3.4.2 / 接口版本 5)
+      - name: 3. 添加官方 KernelSU v0.9.5 (非 GKI 最后受支持版本)
         run: |
           cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" | bash -s legacy
-
-          if [ -d "KernelSU-Next" ]; then
-            cd KernelSU-Next
-          elif [ -d "drivers/kernelsu" ]; then
-            cd drivers/kernelsu
-          fi
-          git fetch --tags --depth=100 origin legacy || git fetch --tags || true
-          TARGET_TAG=$(git tag -l "*3.4.2*" | head -n 1)
-          if [ -n "$TARGET_TAG" ]; then
-            echo "找到对应版本标签: $TARGET_TAG"
-            git checkout "$TARGET_TAG"
-          else
-            echo "未找到 v3.4.2 标签，保持当前 legacy 分支"
-          fi
-          echo "=== 当前 KernelSU-Next 版本 ==="
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s v0.9.5
+          echo "=== 当前 KernelSU 版本 ==="
+          cd KernelSU
+          git describe --tags --always
           git log -1 --oneline
           cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
 
-      - name: 3.1 批量修复 KernelSU-Next 在 Linux 4.19 上的头文件与 API 兼容性
+      - name: 3.1 为 KernelSU 打入 SUSFS 补丁 (按 susfs4ksu 非 GKI 说明)
         run: |
-          cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
-          python3 - << 'EOF'
-          import os, re
+          cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel/KernelSU
+          SUSFS_KSU_PATCH="$GITHUB_WORKSPACE/kernel_workspace/susfs/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
+          patch -p1 --fuzz=3 --no-backup-if-mismatch < "$SUSFS_KSU_PATCH"
+          # 按 SUSFS README 要求：强制 KernelSU 不使用任何 kprobe hook，走手动 hook
+          grep -rl "#ifdef CONFIG_KPROBES" kernel | xargs -r sed -i 's/#ifdef CONFIG_KPROBES/#if defined(CONFIG_KPROBES) \&\& 0/g'
+          echo "=== 检查补丁后 KSU_SUSFS 选项 ==="
+          grep -n "KSU_SUSFS" kernel/Kconfig | head -5
 
-          ksu_dir = "drivers/kernelsu"
-          if not os.path.isdir(ksu_dir):
-              print(f"[跳过] 未找到 {ksu_dir}")
-              raise SystemExit(0)
-
-          # 1. 全局批量替换 4.19 中不存在的较新内核头文件
-          header_replacements = {
-              "#include <uapi/linux/mount.h>": "#include <linux/mount.h>\n#include <linux/fs.h>",
-              "#include <linux/minmax.h>": "#include <linux/kernel.h>",
-              "#include <linux/stdarg.h>": "#include <stdarg.h>",
-          }
-          patched_headers = 0
-          for root, _, files in os.walk(ksu_dir):
-              for name in files:
-                  if not name.endswith((".c", ".h")):
-                      continue
-                  path = os.path.join(root, name)
-                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                      content = f.read()
-                  new_content = content
-                  for old_h, new_h in header_replacements.items():
-                      if old_h in new_content:
-                          new_content = new_content.replace(old_h, new_h)
-                  if new_content != content:
-                      with open(path, "w", encoding="utf-8") as f:
-                          f.write(new_content)
-                      patched_headers += 1
-                      print(f"[头文件替换] {path}")
-          print(f"[完成] 共修复 {patched_headers} 个文件的 4.19 头文件引用")
-
-          # 2. 修复 drivers/kernelsu/infra/file_wrapper.c (iopoll 5.1+, remap_file_range 4.20+)
-          fw_c = os.path.join(ksu_dir, "infra/file_wrapper.c")
-          if os.path.exists(fw_c):
-              with open(fw_c, "r", encoding="utf-8") as f:
-                  content = f.read()
-
-              if "#include <linux/version.h>" not in content:
-                  content = "#include <linux/version.h>\n" + content
-
-              content = re.sub(
-                  r'(\s*p->ops\.iopoll\s*=\s*[^;]+;)',
-                  r'\n#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\1\n#endif',
-                  content
-              )
-              content = content.replace(
-                  "return orig->f_op->iopoll(kiocb, spin);",
-                  "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n    return orig->f_op->iopoll(kiocb, spin);\n#else\n    return -EOPNOTSUPP;\n#endif"
-              )
-
-              content = re.sub(
-                  r'(\s*p->ops\.remap_file_range\s*=\s*[^;]+;)',
-                  r'\n#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\1\n#endif',
-                  content
-              )
-              content = re.sub(
-                  r'(static\s+loff_t\s+ksu_wrapper_remap_file_range\([^)]*\)\s*\{.*?\n\})',
-                  r'#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)\n\1\n#endif',
-                  content,
-                  flags=re.DOTALL
-              )
-
-              with open(fw_c, "w", encoding="utf-8") as f:
-                  f.write(content)
-              print("[成功] 已为 file_wrapper.c 添加 Linux 4.19 兼容宏")
-
-          # 3. 修复 drivers/kernelsu/infra/seccomp_cache.c (SECCOMP_ARCH_NATIVE_NR 5.11+)
-          sc_c = os.path.join(ksu_dir, "infra/seccomp_cache.c")
-          if os.path.exists(sc_c):
-              with open(sc_c, "r", encoding="utf-8") as f:
-                  content = f.read()
-
-              compat_macro = (
-                  "#include <asm/unistd.h>\n"
-                  "#ifndef SECCOMP_ARCH_NATIVE_NR\n"
-                  "#define SECCOMP_ARCH_NATIVE_NR NR_syscalls\n"
-                  "#endif\n"
-              )
-              if "SECCOMP_ARCH_NATIVE_NR NR_syscalls" not in content:
-                  content = compat_macro + content
-                  with open(sc_c, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print("[成功] 已为 seccomp_cache.c 添加 SECCOMP_ARCH_NATIVE_NR 兼容宏")
-
-          # 4. 修复 drivers/kernelsu/manager/pkg_observer.c (4.19 缺少 TWA_RESUME 与 handle_inode_event)
-          po_c = os.path.join(ksu_dir, "manager/pkg_observer.c")
-          if os.path.exists(po_c):
-              with open(po_c, "r", encoding="utf-8") as f:
-                  content = f.read()
-
-              # 1) task_work_add(..., TWA_RESUME) -> task_work_add(..., true)
-              content = content.replace("TWA_RESUME", "true")
-
-              # 2) 替换 .handle_inode_event = ksu_handle_inode_event 为 4.19 的 .handle_event 适配函数
-              if ".handle_inode_event = ksu_handle_inode_event" in content:
-                  adapter_code = (
-                      "\n#include <linux/version.h>\n"
-                      "#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)\n"
-                      "static int ksu_handle_event_419(struct fsnotify_group *group,\n"
-                      "\t\t\t\tstruct inode *inode, u32 mask, const void *data,\n"
-                      "\t\t\t\tint data_type, const unsigned char *file_name,\n"
-                      "\t\t\t\tu32 cookie, struct fsnotify_iter_info *iter_info)\n"
-                      "{\n"
-                      "\tstruct qstr dname = QSTR_INIT(file_name ? (const char *)file_name : \"\", file_name ? strlen((const char *)file_name) : 0);\n"
-                      "\treturn ksu_handle_inode_event(NULL, mask, inode, NULL, &dname, cookie);\n"
-                      "}\n"
-                      "#endif\n"
-                  )
-                  content = content.replace(
-                      "static const struct fsnotify_ops ksu_ops = {",
-                      adapter_code + "\nstatic const struct fsnotify_ops ksu_ops = {"
-                  )
-                  content = content.replace(
-                      ".handle_inode_event = ksu_handle_inode_event,",
-                      "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)\n"
-                      "\t.handle_inode_event = ksu_handle_inode_event,\n"
-                      "#else\n"
-                      "\t.handle_event = ksu_handle_event_419,\n"
-                      "#endif"
-                  )
-
-              with open(po_c, "w", encoding="utf-8") as f:
-                  f.write(content)
-              print("[成功] 已为 pkg_observer.c 添加 Linux 4.19 的 TWA_RESUME 与 fsnotify handle_event 兼容补丁")
-          else:
-              print("[跳过] 未找到 drivers/kernelsu/manager/pkg_observer.c")
-
-          # 5. 修复 drivers/kernelsu/policy/allowlist.c (4.19 缺少 TWA_RESUME 与 put_task_struct 声明)
-          al_c = os.path.join(ksu_dir, "policy/allowlist.c")
-          if os.path.exists(al_c):
-              with open(al_c, "r", encoding="utf-8") as f:
-                  content = f.read()
-
-              if "#include <linux/sched/task.h>" not in content:
-                  content = "#include <linux/sched/task.h>\n" + content
-              content = content.replace("TWA_RESUME", "true")
-
-              with open(al_c, "w", encoding="utf-8") as f:
-                  f.write(content)
-              print("[成功] 已为 allowlist.c 补齐 <linux/sched/task.h> 并将 TWA_RESUME 替换为 true")
-          else:
-              print("[跳过] 未找到 drivers/kernelsu/policy/allowlist.c")
-
-          # 6. 修复 drivers/kernelsu/policy/app_profile.c (4.19 缺少 struct seccomp.filter_count)
-          ap_c = os.path.join(ksu_dir, "policy/app_profile.c")
-          if os.path.exists(ap_c):
-              with open(ap_c, "r", encoding="utf-8") as f:
-                  content = f.read()
-
-              if "atomic_set(&current->seccomp.filter_count" in content:
-                  if "#include <linux/version.h>" not in content:
-                      content = "#include <linux/version.h>\n" + content
-                  
-                  content = content.replace(
-                      "atomic_set(&current->seccomp.filter_count, 0);",
-                      "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)\n\tatomic_set(&current->seccomp.filter_count, 0);\n#endif"
-                  )
-                  with open(ap_c, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print("[成功] 已为 app_profile.c 修复 filter_count 兼容性")
-
-          # 7. 全局兜底：替换 drivers/kernelsu/ 中其余残留的 TWA_RESUME
-          twa_patched = 0
-          for root, _, files in os.walk(ksu_dir):
-              for name in files:
-                  if not name.endswith((".c", ".h")):
-                      continue
-                  path = os.path.join(root, name)
-                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                      content = f.read()
-                  if "TWA_RESUME" in content:
-                      with open(path, "w", encoding="utf-8") as f:
-                          f.write(content.replace("TWA_RESUME", "true"))
-                      twa_patched += 1
-                      print(f"[TWA_RESUME 替换] {path}")
-          if twa_patched:
-              print(f"[完成] 额外修复 {twa_patched} 个文件的 TWA_RESUME")
-
-          # 8. 修复 drivers/kernelsu/selinux/rules.c (4.19 缺少 policy_mutex 和 policy 结构体)
-          rules_c = os.path.join(ksu_dir, "selinux/rules.c")
-          if os.path.exists(rules_c):
-              with open(rules_c, "r", encoding="utf-8") as f:
-                  content = f.read()
-              
-              if "LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)" not in content:
-                  # 用 5.1.0 宏包裹全部内容，如果是 4.19 自动走 #else 的空实现逻辑
-                  content = (
-                      "#include <linux/version.h>\n"
-                      "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)\n"
-                      + content +
-                      "\n#else\n"
-                      "/* Linux 4.19 SELinux Rules stubs bypass */\n"
-                      "#include \"sepolicy.h\"\n"
-                      "struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol) { return (struct selinux_policy *)0; }\n"
-                      "void ksu_free_sepolicy(struct selinux_policy *pol) { }\n"
-                      "int apply_kernelsu_rules(void) { return 0; }\n"
-                      "#endif\n"
-                  )
-                  with open(rules_c, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print("[成功] 已为 selinux/rules.c 屏蔽 4.19 不支持的直接 policydb 操作逻辑")
-          EOF
-
-      - name: 3.5 完整集成 KernelSU-Next Manual Hooks (声明 + 实际调用，兼容 C89)
+      - name: 3.5 手动集成 KernelSU hook (官方文档 non-GKI 方式)
         run: |
           cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
           python3 - << 'EOF'
@@ -324,7 +114,7 @@ jobs:
               )
               with open(path, 'w', encoding='utf-8') as f:
                   f.write(new_content)
-              print(f"[成功] 已为 {path} 完整注入声明和调用 (C89 安全位置): {check_call}")
+              print(f"[成功] 已为 {path} 注入声明和调用 (C89 安全位置): {check_call}")
 
           # 1. fs/exec.c -> do_execveat_common
           inject_hook(
@@ -372,224 +162,339 @@ jobs:
               "ksu_handle_stat(&dfd, &filename, &flags);",
               "ksu_handle_stat(&dfd"
           )
+
+          # 5. drivers/input/input.c -> input_handle_event (Safe Mode)
+          inject_hook(
+              "drivers/input/input.c",
+              "extern bool ksu_input_hook __read_mostly;\n"
+              "extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);",
+              r"static void input_handle_event\(struct input_dev \*dev,[^{]*\{",
+              "if (unlikely(ksu_input_hook))\n"
+              "\t\tksu_handle_input_handle_event(&type, &code, &value);",
+              "ksu_handle_input_handle_event(&type"
+          )
+
+          # 6. fs/devpts/inode.c -> devpts_get_priv (修复终端无法执行 pm)
+          inject_hook(
+              "fs/devpts/inode.c",
+              "extern int ksu_handle_devpts(struct inode *);",
+              r"void \*devpts_get_priv\(struct dentry \*dentry\)\s*\{",
+              "ksu_handle_devpts(dentry->d_inode);",
+              "ksu_handle_devpts(dentry->d_inode"
+          )
+
+          # 7. fs/namespace.c -> 反向移植 path_umount (内核 5.9 以下卸载模块所需)
+          ns_path = "fs/namespace.c"
+          if os.path.exists(ns_path):
+              with open(ns_path, 'r', encoding='utf-8') as f:
+                  content = f.read()
+              if "int path_umount(" not in content:
+                  anchor = "static bool is_mnt_ns_file(struct dentry *dentry)"
+                  block = '''#ifdef CONFIG_KSU
+          static int can_umount(const struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+
+          	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+          		return -EINVAL;
+          	if (!may_mount())
+          		return -EPERM;
+          	if (path->dentry != path->mnt->mnt_root)
+          		return -EINVAL;
+          	if (!check_mnt(mnt))
+          		return -EINVAL;
+          	if (mnt->mnt.mnt_flags & MNT_LOCKED)
+          		return -EINVAL;
+          	if (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
+          		return -EPERM;
+
+          	return 0;
+          }
+
+          int path_umount(struct path *path, int flags)
+          {
+          	struct mount *mnt = real_mount(path->mnt);
+          	int ret;
+
+          	ret = can_umount(path, flags);
+          	if (!ret)
+          		ret = do_umount(mnt, flags);
+
+          	/* we must not call path_put() here as the dentry refcount is held by
+          	 * the mountpoint */
+          	dput(path->dentry);
+          	mntput_no_expire(mnt);
+          	return ret;
+          }
+          EXPORT_SYMBOL_GPL(path_umount);
+          #endif
+
+          '''
+                  if anchor in content:
+                      content = content.replace(anchor, block + anchor, 1)
+                      with open(ns_path, 'w', encoding='utf-8') as f:
+                          f.write(content)
+                      print("[成功] 已在 fs/namespace.c 反向移植 path_umount / can_umount")
+                  else:
+                      print("[警告] 未在 fs/namespace.c 找到 is_mnt_ns_file 锚点")
+              else:
+                  print("[跳过] fs/namespace.c 已包含 path_umount")
+
+          # 8. fs/internal.h -> path_umount 声明
+          ih_path = "fs/internal.h"
+          if os.path.exists(ih_path):
+              with open(ih_path, 'r', encoding='utf-8') as f:
+                  content = f.read()
+              if "path_umount" not in content:
+                  if "extern void __init mnt_init(void);" in content:
+                      content = content.replace(
+                          "extern void __init mnt_init(void);",
+                          "extern void __init mnt_init(void);\nextern int path_umount(struct path *path, int flags);",
+                          1
+                      )
+                  else:
+                      content += "\nextern int path_umount(struct path *path, int flags);\n"
+                  with open(ih_path, 'w', encoding='utf-8') as f:
+                      f.write(content)
+                  print("[成功] 已在 fs/internal.h 添加 path_umount 声明")
           EOF
 
       - name: 4. 跳过冲突补丁
         run: |
           echo "跳过 n0kernel 专有补丁"
 
-      - name: 5. 修补 SUSFS (内核 + KernelSU Kconfig/源码)
+      - name: 5. 应用 SUSFS 内核补丁
         run: |
           cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
           cp $GITHUB_WORKSPACE/kernel_workspace/susfs/kernel_patches/fs/* ./fs/
           cp $GITHUB_WORKSPACE/kernel_workspace/susfs/kernel_patches/include/linux/* ./include/linux/
           cp $GITHUB_WORKSPACE/kernel_workspace/susfs/kernel_patches/50_add_susfs_in_kernel-4.19.patch .
-          patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.19.patch || echo "内核补丁部分行号偏移忽略"
+          patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_kernel-4.19.patch || echo "内核补丁部分 hunk 冲突，由下一步修复"
 
-          # 将 susfs4ksu 的 KernelSU 补丁打入 KernelSU-Next 目录
-          SUSFS_KSU_PATCH="$GITHUB_WORKSPACE/kernel_workspace/susfs/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
-          if [ -f "$SUSFS_KSU_PATCH" ]; then
-            if [ -d "KernelSU-Next" ]; then
-              cd KernelSU-Next
-            elif [ -d "drivers/kernelsu" ]; then
-              cd drivers/kernelsu
-            fi
-            cp "$SUSFS_KSU_PATCH" .
-            patch -p1 --no-backup-if-mismatch < 10_enable_susfs_for_ksu.patch || echo "KSU SUSFS 补丁部分冲突忽略，请核对 Kconfig"
-            cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
-          else
-            echo "警告：未找到 $SUSFS_KSU_PATCH"
-          fi
-
-      - name: 5.5 精准修复 SUSFS 补丁冲突与链接符号缺失
+      - name: 5.5 修复 SUSFS 补丁在 LineageOS 24 内核上的冲突
         run: |
           cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
           python3 - << 'EOF'
           import os, re
 
-          # 1. 修复 include/linux/mount.h：确保 struct vfsmount 包含 susfs_mnt_id_backup
+          def read(p):
+              with open(p, 'r', encoding='utf-8') as f:
+                  return f.read()
+
+          def write(p, c):
+              with open(p, 'w', encoding='utf-8') as f:
+                  f.write(c)
+
+          # 1. include/linux/mount.h：在 struct vfsmount 中添加 susfs_mnt_id_backup
           mount_h = "include/linux/mount.h"
           if os.path.exists(mount_h):
-              with open(mount_h, "r", encoding="utf-8") as f:
-                  content = f.read()
+              content = read(mount_h)
               if "susfs_mnt_id_backup" not in content:
                   m = re.search(r"struct\s+vfsmount\s*\{.*?\n\}", content, re.DOTALL)
                   if m:
                       block = m.group(0)
                       new_block = block[:-2] + "\n#ifdef CONFIG_KSU_SUSFS\n\tu64 susfs_mnt_id_backup;\n#endif\n}"
                       content = content[:m.start()] + new_block + content[m.end():]
-                      with open(mount_h, "w", encoding="utf-8") as f:
-                          f.write(content)
-                      print("[成功] 已在 include/linux/mount.h 中添加 susfs_mnt_id_backup")
+                      write(mount_h, content)
+                      print("[成功] 已在 include/linux/mount.h 添加 susfs_mnt_id_backup")
                   else:
-                      m2 = re.search(r"(ANDROID_KABI_RESERVE\([0-9]+\);)", content)
-                      if m2:
-                          inject = "\n#ifdef CONFIG_KSU_SUSFS\n\tu64 susfs_mnt_id_backup;\n#endif"
-                          content = content[:m2.end(1)] + inject + content[m2.end(1):]
-                          with open(mount_h, "w", encoding="utf-8") as f:
-                              f.write(content)
-                          print("[成功] 已在 include/linux/mount.h 的 ANDROID_KABI_RESERVE 后添加 susfs_mnt_id_backup")
-                      else:
-                          print("[警告] 未在 mount.h 找到 struct vfsmount 结束位置")
+                      print("[警告] 未在 mount.h 找到 struct vfsmount")
               else:
                   print("[跳过] mount.h 已包含 susfs_mnt_id_backup")
 
-          # 2. 修复 fs/namespace.c：精准检查 DEFINE_IDA、全局 bool 定义和函数声明
+          # 2. fs/namespace.c：补齐失败 hunks 并清理误匹配
           ns_c = "fs/namespace.c"
           if os.path.exists(ns_c):
-              with open(ns_c, "r", encoding="utf-8") as f:
-                  content = f.read()
+              content = read(ns_c)
 
-              header_block = []
-              if '#include <linux/susfs_def.h>' not in content:
-                  header_block.append("#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif")
-              if "DEFINE_IDA(susfs_mnt_id_ida)" not in content:
-                  header_block.extend([
-                      "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
-                      "static DEFINE_IDA(susfs_mnt_id_ida);",
-                      "static DEFINE_IDA(susfs_mnt_group_ida);",
-                      "#ifndef DEFAULT_SUS_MNT_ID",
-                      "#define DEFAULT_SUS_MNT_ID 100000",
-                      "#endif",
-                      "#ifndef DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE",
-                      "#define DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE 1000000",
-                      "#endif",
-                      "#ifndef DEFAULT_SUS_MNT_GROUP_ID",
-                      "#define DEFAULT_SUS_MNT_GROUP_ID 1000",
-                      "#endif",
-                      "#ifndef CL_ZYGOTE_COPY_MNT_NS",
-                      "#define CL_ZYGOTE_COPY_MNT_NS BIT(24)",
-                      "#endif",
-                      "#ifndef CL_COPY_MNT_NS",
-                      "#define CL_COPY_MNT_NS BIT(25)",
-                      "#endif",
-                      "#endif"
-                  ])
-              required_declarations = [
-                  "extern bool susfs_is_current_ksu_domain(void);",
-                  "extern bool susfs_is_current_zygote_domain(void);",
-                  "extern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);",
-                  "extern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);",
-                  "extern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);",
-                  "bool susfs_is_auto_add_sus_bind_mount_enabled = true;",
-                  "bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;",
-                  "bool susfs_is_auto_add_sus_ksu_default_mount_enabled = true;",
-              ]
-              missing_declarations = [
-                  decl for decl in required_declarations
-                  if decl not in content
-              ]
-              if missing_declarations:
-                  header_block.append("#ifdef CONFIG_KSU_SUSFS")
-                  header_block.extend(missing_declarations)
-                  header_block.append("#endif")
-
-              if header_block:
-                  anchor = '#include "internal.h"'
-                  block = "\n" + "\n".join(header_block) + "\n"
-                  if anchor in content:
-                      content = content.replace(anchor, anchor + block, 1)
-                  else:
-                      content = block + content
-                  print("[成功] 已在 fs/namespace.c 补齐 SUSFS 头文件、声明、宏和全局开关")
-
-              # 修复 alloc_vfsmnt() 只传了 1 个参数的旧调用（改为 3 个参数）
-              content_new = re.sub(
-                  r'\balloc_vfsmnt\s*\(([^,()\n]+)\)',
-                  r'alloc_vfsmnt(\1, false, 0)',
-                  content
+              # 2.1 移除 hunk #8 误匹配到 clone_mnt 的旧代码块
+              misplaced = (
+                  "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                  "\t// If caller process is zygote, then it is a normal mount, so we just reorder the mnt_id\n"
+                  "\tif (susfs_is_current_zygote_domain()) {\n"
+                  "\t\tmnt->mnt.susfs_mnt_id_backup = mnt->mnt_id;\n"
+                  "\t\tmnt->mnt_id = current->susfs_last_fake_mnt_id++;\n"
+                  "\t}\n"
+                  "#endif\n"
               )
-              if content_new != content:
-                  print("[成功] 已自动补齐 fs/namespace.c 中 alloc_vfsmnt 的缺失参数")
-                  content = content_new
+              if misplaced in content:
+                  content = content.replace(misplaced, "", 1)
+                  print("[成功] 已移除误匹配到 clone_mnt 的 zygote 重排代码块")
 
-              with open(ns_c, "w", encoding="utf-8") as f:
-                  f.write(content)
+              # 2.2 hunk #1：头文件、extern、DEFINE_IDA、CL_ 标志、开关变量
+              if "#include <linux/susfs_def.h>" not in content:
+                  header_block = (
+                      "\n#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)\n"
+                      "#include <linux/susfs_def.h>\n"
+                      "#endif\n"
+                      "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                      "extern bool susfs_is_current_ksu_domain(void);\n"
+                      "extern bool susfs_is_current_zygote_domain(void);\n"
+                      "static DEFINE_IDA(susfs_mnt_id_ida);\n"
+                      "static DEFINE_IDA(susfs_mnt_group_ida);\n"
+                      "#ifndef CL_ZYGOTE_COPY_MNT_NS\n"
+                      "#define CL_ZYGOTE_COPY_MNT_NS BIT(24)\n"
+                      "#endif\n"
+                      "#ifndef CL_COPY_MNT_NS\n"
+                      "#define CL_COPY_MNT_NS BIT(25)\n"
+                      "#endif\n"
+                      "#endif\n"
+                      "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT\n"
+                      "extern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);\n"
+                      "bool susfs_is_auto_add_sus_ksu_default_mount_enabled = true;\n"
+                      "#endif\n"
+                      "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT\n"
+                      "extern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);\n"
+                      "bool susfs_is_auto_add_sus_bind_mount_enabled = true;\n"
+                      "#endif\n"
+                      "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT\n"
+                      "extern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);\n"
+                      "bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;\n"
+                      "#endif\n"
+                  )
+                  anchor = '#include "internal.h"'
+                  if anchor in content:
+                      content = content.replace(anchor, anchor + "\n" + header_block, 1)
+                  else:
+                      content = header_block + content
+                  print("[成功] 已在 fs/namespace.c 补齐 SUSFS 头文件、声明、DEFINE_IDA 与全局开关")
 
-          # 3. 修复 fs/proc/task_mmu.c 引入 susfs_def.h
+              # 2.3 hunk #7：vfs_create_mount 的 alloc_vfsmnt (fs_context 版 vfs_kern_mount)
+              old_mount = '\tmnt = alloc_vfsmnt(fc->source ?: "none");\n'
+              if old_mount in content:
+                  new_mount = (
+                      "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                      "\t// For newly created mounts, the only caller process we care is KSU\n"
+                      "\tif (unlikely(susfs_is_current_ksu_domain())) {\n"
+                      '\t\tmnt = alloc_vfsmnt(fc->source ?: "none", true, 0);\n'
+                      "\t\tgoto bypass_orig_flow;\n"
+                      "\t}\n"
+                      '\tmnt = alloc_vfsmnt(fc->source ?: "none", false, 0);\n'
+                      "bypass_orig_flow:\n"
+                      "#else\n"
+                      '\tmnt = alloc_vfsmnt(fc->source ?: "none");\n'
+                      "#endif\n"
+                  )
+                  content = content.replace(old_mount, new_mount, 1)
+                  print("[成功] 已修复 vfs_create_mount 中 alloc_vfsmnt 的 KSU 伪装逻辑")
+
+              # 2.4 hunk #9：clone_mnt 顶部 alloc_vfsmnt 分支
+              if "bool is_current_ksu_domain = susfs_is_current_ksu_domain();" not in content:
+                  old_clone = (
+                      "\tstruct mount *mnt;\n"
+                      "\tint err;\n"
+                      "\n"
+                      "\tmnt = alloc_vfsmnt(old->mnt_devname);\n"
+                  )
+                  new_clone = (
+                      "\tstruct mount *mnt;\n"
+                      "\tint err;\n"
+                      "\n"
+                      "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                      "\tbool is_current_ksu_domain = susfs_is_current_ksu_domain();\n"
+                      "\tbool is_current_zygote_domain = susfs_is_current_zygote_domain();\n"
+                      "\n"
+                      "\tif (unlikely(is_current_ksu_domain)) {\n"
+                      "\t\tif (!(flag & CL_COPY_MNT_NS)) {\n"
+                      "\t\t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);\n"
+                      "\t\t\tgoto bypass_orig_flow;\n"
+                      "\t\t}\n"
+                      "\t\tmnt = alloc_vfsmnt(old->mnt_devname, true, old->mnt_id);\n"
+                      "\t\tif (mnt) {\n"
+                      "\t\t\tmnt->mnt.susfs_mnt_id_backup = DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE;\n"
+                      "\t\t}\n"
+                      "\t\tgoto bypass_orig_flow;\n"
+                      "\t}\n"
+                      "\tif (likely(is_current_zygote_domain) && (old->mnt_id >= DEFAULT_SUS_MNT_ID)) {\n"
+                      "\t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);\n"
+                      "\t\tgoto bypass_orig_flow;\n"
+                      "\t}\n"
+                      "\tif ((flag & CL_COPY_MNT_NS) && (old->mnt_id >= DEFAULT_SUS_MNT_ID)) {\n"
+                      "\t\tmnt = alloc_vfsmnt(old->mnt_devname, true, 0);\n"
+                      "\t\tgoto bypass_orig_flow;\n"
+                      "\t}\n"
+                      "\tmnt = alloc_vfsmnt(old->mnt_devname, false, 0);\n"
+                      "bypass_orig_flow:\n"
+                      "#else\n"
+                      "\tmnt = alloc_vfsmnt(old->mnt_devname);\n"
+                      "#endif\n"
+                  )
+                  if old_clone in content:
+                      content = content.replace(old_clone, new_clone, 1)
+                      print("[成功] 已修复 clone_mnt 中 alloc_vfsmnt 的 KSU/zygote 分支")
+                  else:
+                      print("[警告] 未在 clone_mnt 找到 alloc_vfsmnt 锚点")
+
+              # 2.5 hunk #10：clone_mnt 中 zygote 的 mnt_id 重排
+              if "!(flag & CL_ZYGOTE_COPY_MNT_NS)" not in content:
+                  old_reorder_re = re.compile(
+                      r'(\tmnt->mnt_parent = mnt;\n)[ \t]*\n*'
+                      r'(\tlock_mount_hash\(\);\n\tlist_add_tail\(&mnt->mnt_instance, &sb->s_mounts\);\n)'
+                  )
+                  new_reorder = (
+                      "\\1\n"
+                      "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                      "\t// If caller process is zygote and not doing unshare, reorder the mnt_id\n"
+                      "\tif (likely(is_current_zygote_domain) && !(flag & CL_ZYGOTE_COPY_MNT_NS)) {\n"
+                      "\t\tmnt->mnt.susfs_mnt_id_backup = mnt->mnt_id;\n"
+                      "\t\tmnt->mnt_id = current->susfs_last_fake_mnt_id++;\n"
+                      "\t}\n"
+                      "#endif\n"
+                      "\n"
+                      "\\2"
+                  )
+                  content, n = old_reorder_re.subn(new_reorder, content, count=1)
+                  if n:
+                      print("[成功] 已修复 clone_mnt 中 zygote mnt_id 重排逻辑")
+                  else:
+                      print("[警告] 未找到 clone_mnt 中 mnt_parent 锚点")
+
+              write(ns_c, content)
+
+          # 3. fs/proc/task_mmu.c：补上 hunk #1 缺失的 susfs_def.h
           mmu_c = "fs/proc/task_mmu.c"
           if os.path.exists(mmu_c):
-              with open(mmu_c, "r", encoding="utf-8") as f:
-                  content = f.read()
+              content = read(mmu_c)
               if "susfs_def.h" not in content:
-                  content = content.replace(
-                      "#include <linux/mm.h>",
-                      "#include <linux/mm.h>\n#include <linux/susfs_def.h>",
-                      1
-                  )
-                  with open(mmu_c, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print("[成功] 已在 fs/proc/task_mmu.c 添加 susfs_def.h")
+                  if "#include <linux/mm.h>" in content:
+                      content = content.replace(
+                          "#include <linux/mm.h>",
+                          "#include <linux/mm.h>\n#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif",
+                          1
+                      )
+                  else:
+                      content = "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif\n" + content
+                  write(mmu_c, content)
+                  print("[成功] 已为 fs/proc/task_mmu.c 补齐 susfs_def.h")
 
-          # 4. 精准检查并补充 include/linux/susfs_def.h 中的缺失 #define 宏
+          # 4. include/linux/susfs_def.h：补齐可能缺失的宏
           susfs_def = "include/linux/susfs_def.h"
           if os.path.exists(susfs_def):
-              with open(susfs_def, "r", encoding="utf-8") as f:
-                  content = f.read()
+              content = read(susfs_def)
               additions = ""
               if "#define INODE_STATE_SUS_KSTAT" not in content:
-                  additions += "\n#ifndef INODE_STATE_SUS_KSTAT\n#define INODE_STATE_SUS_KSTAT BIT(25)\n#endif\n"
-              if "#define DEFAULT_SUS_MNT_ID " not in content and "#define DEFAULT_SUS_MNT_ID\t" not in content:
+                  additions += "\n#ifndef INODE_STATE_SUS_KSTAT\n#define INODE_STATE_SUS_KSTAT BIT(26)\n#endif\n"
+              if "#define DEFAULT_SUS_MNT_ID " not in content:
                   additions += "\n#ifndef DEFAULT_SUS_MNT_ID\n#define DEFAULT_SUS_MNT_ID 100000\n#endif\n"
               if "#define DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE" not in content:
                   additions += "\n#ifndef DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE\n#define DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE 1000000\n#endif\n"
               if "#define DEFAULT_SUS_MNT_GROUP_ID" not in content:
                   additions += "\n#ifndef DEFAULT_SUS_MNT_GROUP_ID\n#define DEFAULT_SUS_MNT_GROUP_ID 1000\n#endif\n"
               if additions:
-                  content += additions
-                  with open(susfs_def, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print("[成功] 已在 susfs_def.h 中补齐缺失的 SUSFS 宏定义")
-
-          # 5. 解决链接阶段 undefined symbol 报错（直接检测 __weak 兜底，不受 extern/ifdef 干扰）
-          susfs_c = "fs/susfs.c"
-          if os.path.exists(susfs_c):
-              with open(susfs_c, "r", encoding="utf-8") as f:
-                  content = f.read()
-              stubs = []
-              if "bool __weak susfs_is_current_ksu_domain(" not in content:
-                  stubs.append("bool __weak susfs_is_current_ksu_domain(void) { return false; }")
-              if "bool __weak susfs_is_current_zygote_domain(" not in content:
-                  stubs.append("bool __weak susfs_is_current_zygote_domain(void) { return false; }")
-              if "void __weak susfs_try_umount_all(" not in content:
-                  stubs.append("void __weak susfs_try_umount_all(uid_t uid) { }")
-              if "void __weak ksu_try_umount(" not in content:
-                  stubs.append("void __weak ksu_try_umount(const char *mnt, bool check_mnt, int flags, uid_t uid) { }")
-              if stubs:
-                  content += "\n/* Linker fallback weak stubs */\n" + "\n".join(stubs) + "\n"
-                  with open(susfs_c, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print("[成功] 已在 fs/susfs.c 末尾强行补齐 __weak 符号定义")
-
-          # 6. 修复 drivers/kernelsu/core/init.c 链接找不到 setenforce 的问题
-          selinux_c = "drivers/kernelsu/selinux/selinux.c"
-          if os.path.exists(selinux_c):
-              with open(selinux_c, "r", encoding="utf-8") as f:
-                  content = f.read()
-              if "void ksu_setenforce(" in content and "void setenforce(" not in content:
-                  content += "\nvoid setenforce(bool enforce) { ksu_setenforce(enforce); }\n"
-                  with open(selinux_c, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print("[成功] 已在 selinux.c 添加 setenforce -> ksu_setenforce 包装")
-              elif "void setenforce(" not in content:
-                  content += "\nvoid __weak setenforce(bool enforce) { }\n"
-                  with open(selinux_c, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print("[成功] 已在 selinux.c 添加 __weak setenforce 桩函数")
+                  write(susfs_def, content + additions)
+                  print("[成功] 已在 susfs_def.h 补齐缺失宏")
           EOF
 
-          # 对补丁修复结果做硬性源码检查，防止带缺失定义继续进入完整编译
+          # 硬性检查，防止带缺失定义进入编译
           grep -q "susfs_mnt_id_backup" include/linux/mount.h
           grep -q "DEFINE_IDA(susfs_mnt_id_ida)" fs/namespace.c
           grep -q "DEFINE_IDA(susfs_mnt_group_ida)" fs/namespace.c
-          grep -q "#define DEFAULT_SUS_MNT_ID" include/linux/susfs_def.h
-          grep -q "#define DEFAULT_SUS_MNT_GROUP_ID" include/linux/susfs_def.h
-          grep -q "extern bool susfs_is_current_ksu_domain(void);" fs/namespace.c
-          grep -q "extern bool susfs_is_current_zygote_domain(void);" fs/namespace.c
-          grep -q "extern void susfs_auto_add_sus_ksu_default_mount(const char __user \*to_pathname);" fs/namespace.c
-          echo "[成功] SUSFS namespace/mount 修复检查通过"
+          grep -q "DEFAULT_SUS_MNT_ID" include/linux/susfs_def.h
+          grep -q "is_current_ksu_domain" fs/namespace.c
+          grep -q "path_umount" fs/namespace.c
+          echo "[成功] SUSFS 修复检查通过"
 
-      - name: 6. 开始合并配置并编译
+      - name: 6. 合并配置并编译
         run: |
           export PATH=$GITHUB_WORKSPACE/kernel_workspace/clang/bin:$PATH
           export CCACHE_DIR=~/.ccache
@@ -598,14 +503,9 @@ jobs:
 
           cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
 
-          # 确保内核主菜单引入了 kernelsu
-          grep -q "kernelsu" drivers/Kconfig || echo 'source "drivers/kernelsu/Kconfig"' >> drivers/Kconfig
-
-          # 打印 Kbuild 第 215-225 行核对
-          sed -n '215,225p' drivers/kernelsu/Kbuild
-
-          # 跳过误报的 No hooks 拦截，让编译器真正去编译 kernelsu 源码
-          sed -i 's/\$(error -- KernelSU-Next: No hooks were defined/# \$(error -- KernelSU-Next: No hooks were defined/g' drivers/kernelsu/Kbuild
+          # 确认内核主菜单引入 kernelsu（setup.sh 已添加，这里兜底）
+          grep -q "kernelsu" drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q "kernelsu" drivers/Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
 
           if [ ! -z "${{ inputs.version }}" ]; then
             echo "-${{ inputs.version }}" > .version
@@ -613,7 +513,6 @@ jobs:
 
           mkdir -p out/
 
-          # 全局导出编译器变量
           export ARCH=arm64
           export CC="ccache clang"
           export CLANG_TRIPLE=aarch64-linux-gnu-
@@ -631,33 +530,30 @@ jobs:
           # 禁用 LTO，大幅缩短链接时间
           scripts/config --file out/.config --disable LTO_CLANG_FULL --disable LTO_CLANG_THIN --enable LTO_NONE --enable LTO_CLANG_NONE
 
-          # 开启必需依赖及 KSU / SUSFS
-          scripts/config --file out/.config --enable KPROBES
-          scripts/config --file out/.config --enable HAVE_KPROBES
-          scripts/config --file out/.config --enable KPROBE_EVENTS
+          # 官方文档要求：手动集成时开启 CONFIG_KSU 并禁用 CONFIG_KPROBES（避免误触发 Safe Mode）
           scripts/config --file out/.config --enable KSU
+          scripts/config --file out/.config --disable KPROBES
+          scripts/config --file out/.config --disable KPROBE_EVENTS
           scripts/config --file out/.config --enable KSU_SUSFS
 
           # 生成最终配置
           make O=out olddefconfig
 
-          echo "=== 1. 检查 KSU 与 SUSFS 配置 ==="
-          grep -E "^CONFIG_KSU=|^CONFIG_KSU_SUSFS" out/.config || echo "警告：未找到启用的 KSU 或 SUSFS 配置！"
+          echo "=== 1. 检查 KSU / SUSFS / KPROBES 配置 ==="
+          grep -E "^CONFIG_KSU=|^CONFIG_KSU_SUSFS=|^# CONFIG_KPROBES|^CONFIG_KPROBES" out/.config || true
 
-          echo "=== 2. 检查 SUSFS 头文件是否已复制 ==="
+          echo "=== 2. 检查 SUSFS 源码文件 ==="
           ls -l include/linux/susfs*.h fs/susfs*.c 2>/dev/null || echo "警告：未找到 SUSFS 源码文件！"
 
           echo "=== 3. 检查 KernelSU Kconfig 中的 SUSFS 选项 ==="
-          grep -n -A 5 "KSU_SUSFS" drivers/kernelsu/Kconfig 2>/dev/null || echo "警告：drivers/kernelsu/Kconfig 中仍无 KSU_SUSFS！"
-          echo "=================================="
+          grep -n -A 3 "KSU_SUSFS" drivers/kernelsu/Kconfig 2>/dev/null | head -20 || echo "警告：drivers/kernelsu/Kconfig 中无 KSU_SUSFS！"
 
           # 启动编译
           make -j$(nproc --all) O=out
 
           echo "=== 4. 验证 KSU 与 SUSFS 编译产物 ==="
           ls -l out/drivers/kernelsu/built-in.a 2>/dev/null || echo "警告：KSU built-in.a 未生成！"
-          ls -l out/fs/susfs.o 2>/dev/null || echo "提示：out/fs/susfs.o 未生成（请确认 SUSFS 配置名或补丁是否生效）"
-          echo "===================================="
+          ls -l out/fs/susfs.o 2>/dev/null || echo "提示：out/fs/susfs.o 未生成（请确认 SUSFS 配置或补丁是否生效）"
 
           ccache -s
 
@@ -671,6 +567,6 @@ jobs:
       - name: 8. 上传 Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: UMI-LOS24-KernelSU-Next-SUSFS
+          name: UMI-LOS24-KernelSU-SUSFS
           path: kernel_workspace/src/Anykernel/*
           retention-days: 3
