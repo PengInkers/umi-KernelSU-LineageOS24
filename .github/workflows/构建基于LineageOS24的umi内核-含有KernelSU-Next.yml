@@ -1,0 +1,334 @@
+name: Build LineageOS 24 KernelSU-Next Kernel
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Custom Version Name"
+        required: false
+        default: "umi-lineage24"
+        type: string
+
+jobs:
+  build_job:
+    runs-on: ubuntu-22.04
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CI: "false"
+    steps:
+      - name: 1. 拉取编译链
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/kernel_workspace
+          cd $GITHUB_WORKSPACE/kernel_workspace
+          wget -q https://github.com/ZyCromerZ/Clang/releases/download/19.0.0git-20240125-release/Clang-19.0.0git-20240125.tar.gz
+          mkdir -p clang
+          tar -xzf Clang-19.0.0git-20240125-release/Clang-19.0.0git-20240125.tar.gz -C clang 2>/dev/null || tar -xzf Clang-19.0.0git-20240125.tar.gz -C clang
+
+      - name: 1.5 设置 CCache 编译缓存
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-kernel-ksunext-ccache-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-kernel-ksunext-ccache-
+
+      - name: 1.6 安装环境依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache
+
+      - name: 2. 拉取源码
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace
+          git clone https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git -b lineage-24.0 --depth=1 android_kernel
+          git clone https://github.com/clcwpwqi/kernel.git src
+
+      - name: 3. 添加 KernelSU-Next (legacy 非 GKI 分支)
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+          echo "=== 当前 KernelSU-Next 版本 ==="
+          cd KernelSU-Next
+          git describe --tags --always
+          git log -1 --oneline
+          cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
+
+      - name: 3.5 手动集成 KernelSU-Next hook (官方 non-GKI 文档方式)
+        run: |
+          cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
+          python3 - << 'EOF'
+          import os, re
+
+          def read(p):
+              with open(p, 'r', encoding='utf-8') as f:
+                  return f.read()
+
+          def write(p, c):
+              with open(p, 'w', encoding='utf-8') as f:
+                  f.write(c)
+
+          # 1. fs/exec.c -> do_execve / compat_do_execve
+          p = "fs/exec.c"
+          c = read(p)
+          if "ksu_handle_execveat" not in c:
+              decl = ("#ifdef CONFIG_KSU\n"
+                      "__attribute__((hot))\n"
+                      "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+                      "\t\t\t\tvoid *argv, void *envp, int *flags);\n"
+                      "#endif\n\n")
+              anchor = "int do_execve(struct filename *filename,"
+              if anchor in c:
+                  c = c.replace(anchor, decl + anchor, 1)
+                  old = "\treturn do_execveat_common(AT_FDCWD, filename, argv, envp, 0);"
+                  new = ("#ifdef CONFIG_KSU\n"
+                         "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
+                         "#endif\n" + old)
+                  n = c.count(old)
+                  if n:
+                      c = c.replace(old, new)
+                      write(p, c)
+                      print(f"[成功] fs/exec.c 注入 {n} 处 ksu_handle_execveat")
+                  else:
+                      print("[警告] fs/exec.c 未找到 do_execveat_common 调用")
+              else:
+                  print("[警告] fs/exec.c 未找到 do_execve 锚点")
+          else:
+              print("[跳过] fs/exec.c 已包含 hook")
+
+          # 2. fs/open.c -> SYSCALL_DEFINE3(faccessat)
+          p = "fs/open.c"
+          c = read(p)
+          if "ksu_handle_faccessat" not in c:
+              old = ("SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n"
+                     "{\n"
+                     "\treturn do_faccessat(dfd, filename, mode);\n"
+                     "}")
+              new = ("#ifdef CONFIG_KSU\n"
+                     "__attribute__((hot))\n"
+                     "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+                     "\t\t\t\tint *mode, int *flags);\n"
+                     "#endif\n\n"
+                     "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n"
+                     "{\n"
+                     "#ifdef CONFIG_KSU\n"
+                     "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
+                     "#endif\n"
+                     "\treturn do_faccessat(dfd, filename, mode);\n"
+                     "}")
+              if old in c:
+                  c = c.replace(old, new, 1)
+                  write(p, c)
+                  print("[成功] fs/open.c 注入 ksu_handle_faccessat")
+              else:
+                  print("[警告] fs/open.c 未找到 faccessat 系统调用锚点")
+          else:
+              print("[跳过] fs/open.c 已包含 hook")
+
+          # 3. fs/read_write.c -> SYSCALL_DEFINE3(read)
+          # 注意：KernelSU-Next legacy 当前版本的 ksu_handle_sys_read() 只接收 fd 一个参数
+          p = "fs/read_write.c"
+          c = read(p)
+          if "ksu_handle_sys_read" not in c:
+              old = ("SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)\n"
+                     "{\n"
+                     "\treturn ksys_read(fd, buf, count);\n"
+                     "}")
+              new = ("#ifdef CONFIG_KSU\n"
+                     "extern bool ksu_vfs_read_hook __read_mostly;\n"
+                     "extern void ksu_handle_sys_read(unsigned int fd);\n"
+                     "#endif\n\n"
+                     "SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)\n"
+                     "{\n"
+                     "#ifdef CONFIG_KSU\n"
+                     "\tif (unlikely(ksu_vfs_read_hook))\n"
+                     "\t\tksu_handle_sys_read(fd);\n"
+                     "#endif\n"
+                     "\treturn ksys_read(fd, buf, count);\n"
+                     "}")
+              if old in c:
+                  c = c.replace(old, new, 1)
+                  write(p, c)
+                  print("[成功] fs/read_write.c 注入 ksu_handle_sys_read")
+              else:
+                  print("[警告] fs/read_write.c 未找到 read 系统调用锚点")
+          else:
+              print("[跳过] fs/read_write.c 已包含 hook")
+
+          # 4. fs/stat.c -> SYSCALL_DEFINE4(newfstatat)
+          p = "fs/stat.c"
+          c = read(p)
+          if "ksu_handle_stat" not in c:
+              old = ("SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,\n"
+                     "\t\tstruct stat __user *, statbuf, int, flag)\n"
+                     "{\n"
+                     "\tstruct kstat stat;\n"
+                     "\tint error;\n"
+                     "\n"
+                     "\terror = vfs_fstatat(dfd, filename, &stat, flag);")
+              new = ("#ifdef CONFIG_KSU\n"
+                     "__attribute__((hot))\n"
+                     "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
+                     "\t\t\t\tint *flags);\n"
+                     "#endif\n\n"
+                     "SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,\n"
+                     "\t\tstruct stat __user *, statbuf, int, flag)\n"
+                     "{\n"
+                     "\tstruct kstat stat;\n"
+                     "\tint error;\n"
+                     "\n"
+                     "#ifdef CONFIG_KSU\n"
+                     "\tksu_handle_stat(&dfd, &filename, &flag);\n"
+                     "#endif\n"
+                     "\terror = vfs_fstatat(dfd, filename, &stat, flag);")
+              if old in c:
+                  c = c.replace(old, new, 1)
+                  write(p, c)
+                  print("[成功] fs/stat.c 注入 ksu_handle_stat")
+              else:
+                  print("[警告] fs/stat.c 未找到 newfstatat 系统调用锚点")
+          else:
+              print("[跳过] fs/stat.c 已包含 hook")
+
+          # 5. kernel/reboot.c -> SYSCALL_DEFINE4(reboot)
+          # Kbuild 会检查 kernel/reboot.c 中是否存在 ksu_handle_sys_reboot 作为手动 hook 启用标志
+          p = "kernel/reboot.c"
+          c = read(p)
+          if "ksu_handle_sys_reboot" not in c:
+              old = ("SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,\n"
+                     "\t\tvoid __user *, arg)\n"
+                     "{\n"
+                     "\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n"
+                     "\tchar buffer[256];\n"
+                     "\tint ret = 0;\n")
+              new = ("#ifdef CONFIG_KSU\n"
+                     "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+                     "#endif\n\n"
+                     + old +
+                     "#ifdef CONFIG_KSU\n"
+                     "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+                     "#endif\n\n")
+              if old in c:
+                  c = c.replace(old, new, 1)
+                  write(p, c)
+                  print("[成功] kernel/reboot.c 注入 ksu_handle_sys_reboot")
+              else:
+                  print("[警告] kernel/reboot.c 未找到 reboot 系统调用锚点")
+          else:
+              print("[跳过] kernel/reboot.c 已包含 hook")
+
+          # 6. drivers/input/input.c -> input_handle_event (Safe Mode，额外补充)
+          p = "drivers/input/input.c"
+          if os.path.exists(p):
+              c = read(p)
+              if "ksu_handle_input_handle_event" not in c:
+                  pat = re.compile(
+                      r"(static void input_handle_event\(struct input_dev \*dev,\s*\n\s*unsigned int type, unsigned int code, int value\)\s*\{\s*\n)"
+                      r"(\s*int disposition = input_get_disposition\(dev, type, code, &value\);\n)"
+                  )
+                  repl = (
+                      "#ifdef CONFIG_KSU\n"
+                      "extern bool ksu_input_hook __read_mostly;\n"
+                      "extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n"
+                      "#endif\n\n"
+                      r"\1"
+                      r"\2"
+                      "#ifdef CONFIG_KSU\n"
+                      "\tif (unlikely(ksu_input_hook))\n"
+                      "\t\tksu_handle_input_handle_event(&type, &code, &value);\n"
+                      "#endif\n"
+                  )
+                  c2, n = pat.subn(repl, c, count=1)
+                  if n:
+                      write(p, c2)
+                      print("[成功] drivers/input/input.c 注入 Safe Mode hook")
+                  else:
+                      print("[警告] drivers/input/input.c 未找到 input_handle_event 锚点")
+              else:
+                  print("[跳过] drivers/input/input.c 已包含 hook")
+          EOF
+
+          # 硬性检查：KernelSU-Next 的 Kbuild 要求 reboot.c 中包含该符号
+          grep -q "ksu_handle_sys_reboot" kernel/reboot.c
+          grep -q "ksu_handle_execveat" fs/exec.c
+          grep -q "ksu_handle_faccessat" fs/open.c
+          grep -q "ksu_handle_sys_read" fs/read_write.c
+          grep -q "ksu_handle_stat" fs/stat.c
+          echo "[成功] KernelSU-Next 手动 hook 注入检查通过"
+
+      - name: 6. 合并配置并编译
+        run: |
+          export PATH=$GITHUB_WORKSPACE/kernel_workspace/clang/bin:$PATH
+          export CCACHE_DIR=~/.ccache
+          export CCACHE_EXEC=$(which ccache)
+          ccache -M 10G
+
+          cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
+
+          # 确认内核主菜单引入 kernelsu（setup.sh 已添加，这里兜底）
+          grep -q "kernelsu" drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q "kernelsu" drivers/Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
+
+          if [ ! -z "${{ inputs.version }}" ]; then
+            echo "-${{ inputs.version }}" > .version
+          fi
+
+          mkdir -p out/
+
+          export ARCH=arm64
+          export CC="ccache clang"
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export LLVM=1
+          export LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
+          # 合并配置
+          scripts/kconfig/merge_config.sh -O out/ \
+            arch/arm64/configs/vendor/kona-perf_defconfig \
+            arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
+            arch/arm64/configs/vendor/xiaomi/umi.config
+
+          # 启用 LTO（choice: LTO_CLANG / LTO_NONE；ThinLTO 由 THINLTO 控制）
+          scripts/config --file out/.config --enable LTO_CLANG --enable THINLTO --disable LTO_NONE
+
+          # KernelSU-Next 手动 hook 模式：开启 KSU 与 CONFIG_KSU_MANUAL_HOOK，禁用 kprobe
+          scripts/config --file out/.config --enable KSU
+          scripts/config --file out/.config --enable KSU_MANUAL_HOOK
+          scripts/config --file out/.config --disable KSU_KPROBES_HOOK
+          scripts/config --file out/.config --disable KSU_SYSCALL_TABLE_HOOK
+          scripts/config --file out/.config --disable KPROBES
+          scripts/config --file out/.config --disable KPROBE_EVENTS
+
+          # 生成最终配置
+          make O=out olddefconfig
+
+          echo "=== 1. 检查 KernelSU-Next / LTO 配置 ==="
+          grep -E "^CONFIG_KSU=|^CONFIG_KSU_MANUAL_HOOK|^# CONFIG_KSU_MANUAL_HOOK|KPROBES|^CONFIG_LTO|^# CONFIG_LTO|^CONFIG_THINLTO|^# CONFIG_THINLTO|^CONFIG_CFI" out/.config || true
+
+          echo "=== 2. 检查 KernelSU-Next 版本与手动 hook ==="
+          grep -n "ksu_handle_sys_reboot" kernel/reboot.c
+          grep -n "KSU_MANUAL_HOOK" drivers/kernelsu/Kconfig | head -5 || echo "警告：未找到 KSU_MANUAL_HOOK 选项！"
+
+          # 启动编译
+          make -j$(nproc --all) O=out
+
+          echo "=== 3. 验证 KernelSU-Next 编译产物 ==="
+          ls -l out/drivers/kernelsu/built-in.a 2>/dev/null || echo "警告：KSU built-in.a 未生成！"
+          ccache -s
+
+      - name: 7. 打包刷机包
+        run: |
+          # 修正 AnyKernel 刷机界面显示的标识和作者
+          sed -i 's/^kernel\.string=.*/kernel.string=KernelSU-Next Kernel by PengInkers/' $GITHUB_WORKSPACE/kernel_workspace/src/Anykernel/anykernel.sh
+          cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel/out/arch/arm64/boot
+          ls -lh Image
+          mkdir -p $GITHUB_WORKSPACE/kernel_workspace/src/Anykernel/kernels/miui/
+          cp Image $GITHUB_WORKSPACE/kernel_workspace/src/Anykernel/kernels/miui/
+
+      - name: 8. 上传 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: UMI-LOS24-KernelSU-Next
+          path: kernel_workspace/src/Anykernel/*
+          retention-days: 3
