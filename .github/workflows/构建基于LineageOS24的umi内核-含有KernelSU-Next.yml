@@ -44,15 +44,13 @@ jobs:
           git clone https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git -b lineage-24.0 --depth=1 android_kernel
           git clone https://github.com/clcwpwqi/kernel.git src
 
-      - name: 3. 添加 KernelSU-Next (legacy 非 GKI 分支，固定到 UAPI 5 提交)
+      - name: 3. 添加 KernelSU-Next (legacy 非 GKI 分支)
         run: |
           cd $GITHUB_WORKSPACE/kernel_workspace/android_kernel
-          # 固定到 legacy 分支 e3292239 (2026-10-14)，其 KERNEL_SU_UAPI_VERSION=5，
-          # 与已发布的 KernelSU-Next 管理器 v3.4.2 (33355-5) 匹配；
-          # legacy 分支最新 HEAD 已把 UAPI 升到 7，但尚无对应的已发布管理器 APK，
-          # 会出现“当前管理器版本 5 过低，请升级至 7 以上”的提示。
-          KSU_NEXT_COMMIT=e3292239f3b8384cc52bdc6f23995d643271a7ce
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "$KSU_NEXT_COMMIT"
+          # legacy 分支最新 HEAD 使用 KERNEL_SU_UAPI_VERSION=7，
+          # 与 KernelSU-Next 官方 nightly 管理器（如 v3.4.2-413-g32cfed95，33768-7）配套。
+          # 注意：已发布的稳定版 v3.4.2 管理器只支持 UAPI 5，会和该内核不匹配。
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
           echo "=== 当前 KernelSU-Next 版本 ==="
           cd KernelSU-Next
           git describe --tags --always
