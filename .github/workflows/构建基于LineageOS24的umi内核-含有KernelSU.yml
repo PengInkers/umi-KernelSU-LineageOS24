@@ -527,10 +527,9 @@ jobs:
             arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
             arch/arm64/configs/vendor/xiaomi/umi.config
 
-          # 禁用 LTO，大幅缩短链接时间
-          # 注意：本 4.19 内核的 LTO 是 choice (LTO_CLANG / LTO_NONE)，没有 LTO_CLANG_FULL/THIN 选项，
-          # ThinLTO 是独立的 CONFIG_THINLTO；必须直接关闭 LTO_CLANG，否则 defconfig 中的 LTO_CLANG=y 仍会生效
-          scripts/config --file out/.config --disable LTO_CLANG --disable THINLTO --enable LTO_NONE
+          # 启用 LTO（本 4.19 内核为 choice: LTO_CLANG / LTO_NONE，ThinLTO 由 THINLTO 控制）
+          # 保持 defconfig 默认组合：LTO_CLANG=y + THINLTO=y + CFI_CLANG=y，约 7 分钟
+          scripts/config --file out/.config --enable LTO_CLANG --enable THINLTO --disable LTO_NONE
 
           # 官方文档要求：手动集成时开启 CONFIG_KSU 并禁用 CONFIG_KPROBES（避免误触发 Safe Mode）
           scripts/config --file out/.config --enable KSU
