@@ -528,7 +528,9 @@ jobs:
             arch/arm64/configs/vendor/xiaomi/umi.config
 
           # 禁用 LTO，大幅缩短链接时间
-          scripts/config --file out/.config --disable LTO_CLANG_FULL --disable LTO_CLANG_THIN --enable LTO_NONE --enable LTO_CLANG_NONE
+          # 注意：本 4.19 内核的 LTO 是 choice (LTO_CLANG / LTO_NONE)，没有 LTO_CLANG_FULL/THIN 选项，
+          # ThinLTO 是独立的 CONFIG_THINLTO；必须直接关闭 LTO_CLANG，否则 defconfig 中的 LTO_CLANG=y 仍会生效
+          scripts/config --file out/.config --disable LTO_CLANG --disable THINLTO --enable LTO_NONE
 
           # 官方文档要求：手动集成时开启 CONFIG_KSU 并禁用 CONFIG_KPROBES（避免误触发 Safe Mode）
           scripts/config --file out/.config --enable KSU
@@ -539,8 +541,8 @@ jobs:
           # 生成最终配置
           make O=out olddefconfig
 
-          echo "=== 1. 检查 KSU / SUSFS / KPROBES 配置 ==="
-          grep -E "^CONFIG_KSU=|^CONFIG_KSU_SUSFS=|^# CONFIG_KPROBES|^CONFIG_KPROBES" out/.config || true
+          echo "=== 1. 检查 KSU / SUSFS / KPROBES / LTO 配置 ==="
+          grep -E "^CONFIG_KSU=|^CONFIG_KSU_SUSFS=|^# CONFIG_KPROBES|^CONFIG_KPROBES|^CONFIG_LTO|^# CONFIG_LTO|^CONFIG_THINLTO|^# CONFIG_THINLTO|^CONFIG_CFI" out/.config || true
 
           echo "=== 2. 检查 SUSFS 源码文件 ==="
           ls -l include/linux/susfs*.h fs/susfs*.c 2>/dev/null || echo "警告：未找到 SUSFS 源码文件！"
